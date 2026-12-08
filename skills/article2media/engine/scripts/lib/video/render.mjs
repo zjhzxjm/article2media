@@ -15,6 +15,8 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SKILL = path.resolve(HERE, '..', '..', '..');
 const readCss = (n) => fs.readFileSync(path.join(SKILL, 'layouts', n), 'utf8');
 
+import { videoPlatform } from './platforms.mjs';
+
 export const TIMING = { coverHold: 0.5, coverFade: 0.25, voiceLead: 0.05, tail: 1.6, sceneLead: 0.2, fps: 30 };
 
 /** Caption look for a theme: a preset from layouts/video.css plus --cap-* variables (themes/caption-styles.json). */
@@ -138,6 +140,15 @@ export function buildStage(video, align, themeCss, opts = {}) {
     c.fadeOut = !nx || nx.t - c.until > 0.05;
   });
   const cap = captionStyle(opts.theme, video.captions);
+  const platform = videoPlatform(opts.platform);
+  const layout = [
+    `--video-left:${platform.left}px`, `--video-right:${platform.right}px`,
+    `--video-cover-right:${platform.name === 'standard' ? 44 : platform.right}px`,
+    `--video-progress-top:${platform.progressTop}px`,
+    `--video-scene-top:${platform.progressTop + 34}px`,
+    `--video-caption-top:${platform.capTop}px`, `--video-caption-height:${platform.capHeight}px`,
+    `--video-content-bottom:${platform.contentBottom}px`,
+  ].join(';');
   // Captions are the only text put on the page after it has loaded. A hidden copy of all of it makes the web font's
   // glyph slices load before the first frame; otherwise, on a cold font cache, a new line is blank for a few frames.
 
@@ -157,14 +168,14 @@ export function buildStage(video, align, themeCss, opts = {}) {
     const own = events.filter((e) => e.scene === i && !/^sc\d+(cam|chip|deco|illo|clip)?$/.test(e.id) && e.p !== 'pulse' && e.p !== 'focus');
     return { id: sc.id, in: inT, out: outT, lastReveal: own.length ? Math.max(...own.map((e) => e.raw ?? e.t)) : inT };
   });
-  const data = { total, events, counters, karaoke, captions, captionStyle: cap.style, ...(clips.length ? { clips, fps: opts.fps || T.fps } : {}) };
+  const data = { platform, total, events, counters, karaoke, captions, captionStyle: cap.style, ...(clips.length ? { clips, fps: opts.fps || T.fps } : {}) };
   const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>video stage</title>
 <style>${readCss('components.css')}</style>
 <style>${readCss('video.css')}</style>
 <style>${themeCss}</style>
 <style>.page.stage{width:540px;height:960px;padding:0;margin:0}</style>
 </head><body>
-<main class="page stage acc" style="--acc:${acc(0)}">
+<main class="page stage acc" style="--acc:${acc(0)};${layout}">
 <div class="v-progress"><i id="prog"></i></div>
 <div class="v-credit">${esc(opts.credit || '')}</div>
 ${sceneHtml}
@@ -287,10 +298,11 @@ const STAGE_JS = String.raw`
  * skip: [[from, to]] stretches left out because moving footage fills the band there (a full-frame clip), which
  * would read as text.
  */
-export function captionDropouts(mp4, captions, fps, skip = []) {
-  // .v-cap: left 30, right 72, top 676, height 64 CSS px on a 540×960 stage rendered at 2×.
+export function captionDropouts(mp4, captions, fps, skip = [], platform = videoPlatform()) {
+  const crop = [540 - platform.left - platform.right, platform.capHeight, platform.left, platform.capTop]
+    .map((value) => value * 2).join(':');
   const W = 292, H = 32;
-  const r = spawnSync('ffmpeg', ['-v', 'error', '-i', mp4, '-vf', `crop=876:128:60:1352,scale=${W}:${H},format=gray`, '-f', 'rawvideo', '-'], { maxBuffer: 1 << 28 });
+  const r = spawnSync('ffmpeg', ['-v', 'error', '-i', mp4, '-vf', `crop=${crop},scale=${W}:${H},format=gray`, '-f', 'rawvideo', '-'], { maxBuffer: 1 << 28 });
   if (r.status !== 0 || !r.stdout?.length) return null;
   const n = W * H, total = Math.floor(r.stdout.length / n);
   const energy = (f) => {
@@ -357,13 +369,16 @@ export async function renderVideo(video, align, opts) {
     // Layout QA at the end state of each scene: content must stay inside the content box, text must not overflow.
     const qa = await page.evaluate((tl) => {
       const res = [];
-      const box = { l: 30, r: 540 - 72, t: 120, b: 662 };
+      const { name, left, right, progressTop, contentBottom } = tl.platform;
+      const box = { l: left, r: 540 - right, t: progressTop + 22, b: contentBottom };
+      const selector = 'h2,h3,li,.v-big,.v-item,.v-stat,.v-target,.v-src,.v-cta,.v-tag,.v-proof,.v-quote,.v-note,.v-col,.v-pt';
+      const platformSelector = name === 'standard' ? selector : selector + ',.v-headline,.v-sub,.v-photo';
       document.querySelectorAll('.v-scene').forEach((sc, i) => {
         const inEv = tl.events.find((e) => e.id === sc.id && e.p === 'scene-in');
         const outEv = tl.events.find((e) => e.id === sc.id && e.p === 'scene-out');
         const t = outEv ? outEv.t - 0.05 : tl.total - 0.1;
         window.__seek(t);
-        for (const el of sc.querySelectorAll('h2,h3,li,.v-big,.v-item,.v-stat,.v-target,.v-src,.v-cta,.v-tag,.v-proof,.v-quote,.v-note,.v-col,.v-pt')) {
+        for (const el of sc.querySelectorAll(platformSelector)) {
           const r = el.getBoundingClientRect();
           if (r.width < 1) continue;
           const over = Math.max(box.l - r.left, r.right - box.r, box.t - r.top, r.bottom - box.b);
@@ -407,7 +422,7 @@ export async function renderVideo(video, align, opts) {
     await new Promise((r) => enc.on('close', r));
     if (!fs.existsSync(silentMp4)) throw new Error(`编码失败：${encErr.slice(-500)}`);
     log(`  ${nFrames} 帧，用时 ${((Date.now() - t0) / 1000).toFixed(0)}s`);
-    capDrops = captionDropouts(silentMp4, data.captions, fps, (data.clips || []).filter((c) => c.place === 'full').map((c) => [c.t - 0.1, c.until + 0.6]));
+    capDrops = captionDropouts(silentMp4, data.captions, fps, (data.clips || []).filter((c) => c.place === 'full').map((c) => [c.t - 0.1, c.until + 0.6]), data.platform);
 
     // Cover images: full 9:16 frame 0 and a 3:4 center crop for 小红书-style covers.
     ff(['-i', path.join(out, 'cover.jpg'), path.join(out, 'cover.png')]);
@@ -473,7 +488,7 @@ export async function renderVideo(video, align, opts) {
   const srt = data.captions.map((c, k) => `${k + 1}\n${tc(c.t)} --> ${tc(c.until)}\n${c.html.replace(/<[^>]+>/g, '')}\n`).join('\n');
   fs.writeFileSync(path.join(out, 'captions.srt'), srt);
 
-  return { mp4, total, VO, fps, captions: data.captions, captionStyle: data.captionStyle, events: data.events, karaoke: data.karaoke, issues, loudness: loud, capDrops,
+  return { mp4, platform: data.platform.name, total, VO, fps, captions: data.captions, captionStyle: data.captionStyle, events: data.events, karaoke: data.karaoke, issues, loudness: loud, capDrops,
     clips: Object.entries(sceneClips).map(([id, c]) => ({ id, place: c.place, t: c.t, play: c.play })), bed: bed ? { notes: bed.notes, music: bed.music, loudness: bedLoud } : null };
 }
 

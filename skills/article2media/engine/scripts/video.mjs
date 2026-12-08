@@ -13,7 +13,7 @@
 //   node video.mjs voice-design --id <id> --from <已有音色> --prompt "语速放慢、从容不急"           # 保留音色、改语气/语速
 //   node video.mjs probe --voice <id> "GPT" "Claude Code"                         # 试读英文 / 术语
 //
-// Options: --backend voxcpm|edge|say  --voice <id>  --fresh
+// Options: --backend voicestudio|voxcpm|edge|say  --voice <id>  --platform standard|douyin|channels  --fresh
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -29,12 +29,15 @@ import { plainText, toSpoken, speechUnits, captionPhrases, capWidth } from './li
 import { detectImageProviders, pickImageProvider, generateImage } from './lib/imagegen.mjs';
 import { themeStyle, themePalette } from './lib/illustrations.mjs';
 
+import { videoPlatform } from './lib/video/platforms.mjs';
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const { values: opt, positionals } = parseArgs({
   allowPositionals: true,
   options: {
     theme: { type: 'string', short: 't' },
     backend: { type: 'string' },
+    platform: { type: 'string' },
     voice: { type: 'string' },
     images: { type: 'boolean', default: true },
     'no-images': { type: 'boolean', default: false },
@@ -54,11 +57,12 @@ function doctor() {
   const v = detectVoice({ fresh: true });
   const img = detectImageProviders();
   const ffmpeg = spawnSync('ffmpeg', ['-version'], { encoding: 'utf8' }).status === 0;
-  const voiceLine = v.voxcpm ? `✓ 本地 VoxCPM2（${path.basename(v.voxcpm.model)}）：自然、离线，推荐`
+  const voiceLine = v.voicestudio ? (v.voicestudio.running ? '✓ 本机 VoiceStudio（默认）' : '✓ 已安装 VoiceStudio，配音时启动（默认）')
+    : v.voxcpm ? `✓ 本地 VoxCPM2（${path.basename(v.voxcpm.model)}）：自然、离线，推荐`
     : v.edge ? '✓ edge-tts（微软神经语音，免费，需要联网）' : v.say ? '⚠ 只有 macOS 系统语音：能用，但机械感明显' : '✗ 没有可用的配音方式';
   const report = {
     ffmpeg,
-    voice: { best: v.best, voxcpm: !!v.voxcpm, edge: !!v.edge, say: !!v.say },
+    voice: { best: v.best, voicestudio: !!v.voicestudio, voicestudioRunning: !!v.voicestudio?.running, voxcpm: !!v.voxcpm, edge: !!v.edge, say: !!v.say },
     alignment: v.whisper ? 'whisper（逐字时间戳）' : v.edge ? 'edge-tts 词边界' : '按字数估算',
     images: { codex: !!img.codex, gemini: !!img.gemini, openai: !!img.openai, pick: pickImageProvider() },
   };
@@ -67,7 +71,7 @@ function doctor() {
   console.log(`对齐    ${v.whisper ? '✓ 本地 Whisper，逐字时间戳' : v.edge && v.best === 'edge' ? '✓ edge-tts 词边界' : '⚠ 没有逐字时间戳：画面按字数估算对齐'}`);
   console.log(`插画    ${img.codex ? '✓ Codex CLI（用 ChatGPT 登录出图，不需要 key）' : img.openai ? '✓ OpenAI' : img.gemini ? '⚠ 只有 Gemini key（免费层没有图像额度）' : '— 没有出图能力：封面和镜头只用排版与图表（不影响出片）'}`);
   console.log(`ffmpeg  ${ffmpeg ? '✓' : '✗ 需要安装 ffmpeg'}`);
-  if (!v.voxcpm) {
+  if (!v.voxcpm && !v.voicestudio) {
     console.log('\n建议：');
     if (!v.edge) console.log(`  - 免费的 edge-tts 神经语音（不会自动下载，装一次即可）：${v.edgeInstall}`);
     console.log('  - Apple Silicon 上装本地 VoxCPM2（mlx-audio + 模型约 3 GB）可获得最自然的声音，见 references/video-guide.md');
@@ -230,7 +234,7 @@ function review(v, align, rep, outDir) {
   if (rep.bed?.loudness?.i != null) notes.push({ check: '加配乐后的成片', value: `${rep.bed.loudness.i.toFixed(1)} LUFS，峰值 ${rep.bed.loudness.tp?.toFixed(1)} dBFS（旁白响度不变）`, ok: rep.bed.loudness.tp == null || rep.bed.loudness.tp <= -0.5 });
   if ((rep.clips || []).some((c) => c.place === 'full')) notes.push({ check: '全屏片段', value: '这些镜头的字幕丢帧不做逐帧检查（画面在动，量不出来），看 contact-sheet 确认字幕清楚', ok: true });
   if (align.voiceScope === 'local') notes.push({ check: '音色权利', value: `本机个人音色「${align.voiceName}」（${align.voiceSource || '来源未登记'}）：只用于本人制作，公开发布前确认已获授权`, ok: false });
-  const report = { duration: +rep.total.toFixed(2), voice: `${align.backend} · ${align.voiceName}`, checks: notes, issues: rep.issues };
+  const report = { platform: rep.platform, duration: +rep.total.toFixed(2), voice: `${align.backend} · ${align.voiceName}`, checks: notes, issues: rep.issues };
   fs.writeFileSync(path.join(outDir, 'review.json'), JSON.stringify(report, null, 2));
   return report;
 }
@@ -318,17 +322,18 @@ if (cmd === 'voice') { await doVoice(); process.exit(0); }
 if (cmd === 'images') { console.log(JSON.stringify(await images(v, dir, theme), null, 1)); process.exit(0); }
 
 if (cmd === 'render' || cmd === 'make') {
+  const platform = videoPlatform(opt.platform);
   // Narration chunks and their checks are cached, so this only synthesizes lines that changed.
   const align = await doVoice();
   const imgs = opt['no-images'] ? {} : await images(v, dir, theme);
-  const outDir = path.join(dir, theme);
+  const outDir = path.join(dir, platform.name === 'standard' ? theme : `${theme}-${platform.name}`);
   fs.mkdirSync(outDir, { recursive: true });
   const src = content?.source || {};
   const credit = `AI 配音解读 · 内容整理自 ${[src.author, src.handle].filter(Boolean).join(' ') || '原作者'}`;
   const video = v;
   console.log(`渲染：${theme} 主题，1080×1920，${TIMING.fps}fps`);
   const rep = await renderVideo(video, align, {
-    dir: outDir, theme, themeCss: css, credit, narration: path.join(voiceDir, 'narration.wav'),
+    dir: outDir, theme, platform: platform.name, themeCss: css, credit, narration: path.join(voiceDir, 'narration.wav'),
     coverImage: imgs.cover ? pathToFileURL(imgs.cover).href : null,
     sceneImages: Object.fromEntries(Object.entries(imgs).filter(([k]) => k !== 'cover').map(([k, f]) => [k, pathToFileURL(f).href])),
     media,
