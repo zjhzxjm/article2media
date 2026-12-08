@@ -2,6 +2,7 @@
 // and align character timestamps back onto the written script.
 //
 // Backends (best first; all optional):
+//   voicestudio  local VoiceStudio with CosyVoice and the existing reference voice
 //   voxcpm  local VoxCPM2 (MLX, Apple Silicon) cloning a bundled designed voice — natural, offline
 //   edge    Microsoft Edge neural voices via `uvx edge-tts` — free, online, word boundaries
 //   say     macOS system voice — always there on a Mac, sounds robotic (last resort)
@@ -15,6 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { readWav, writeWav, trimSpeech, stats, concat } from './wav.mjs';
 import { toSpoken, isVoiced, voicedOnly, speechUnits, plainText, intToZh, latinWords } from './text.mjs';
 import { medianF0 } from './pitch.mjs';
+import { detectVoiceStudio, runVoiceStudio } from './voicestudio.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SKILL = path.resolve(HERE, '..', '..', '..');
@@ -116,13 +118,14 @@ export function detectVoice({ fresh = false } = {}) {
   // edge-tts counts only when it is already in uv's cache: `--offline` never downloads the package.
   const edgeReady = uvx && ok('uv', [...EDGE_RUN, '-c', 'import edge_tts'], { timeout: 60000 });
   DETECTED = {
+    voicestudio: detectVoiceStudio(),
     voxcpm: mlxPy && model ? { python: mlxPy, model } : null,
     whisper: whisperPy && hfCached(asrModel) ? { python: whisperPy, model: asrModel } : null,
     edge: edgeReady ? { cmd: 'uv' } : null,
     edgeInstall: edgeReady ? null : uvx ? EDGE_INSTALL : `先装 uv（https://docs.astral.sh/uv/），再运行：${EDGE_INSTALL}`,
     say: process.platform === 'darwin' && ok('say', ['-v', '?']) ? { cmd: 'say' } : null,
   };
-  DETECTED.best = DETECTED.voxcpm ? 'voxcpm' : DETECTED.edge ? 'edge' : DETECTED.say ? 'say' : null;
+  DETECTED.best = DETECTED.voicestudio ? 'voicestudio' : DETECTED.voxcpm ? 'voxcpm' : DETECTED.edge ? 'edge' : DETECTED.say ? 'say' : null;
   return DETECTED;
 }
 
@@ -326,15 +329,18 @@ export async function synthesize(scenes, dir, opts = {}) {
     if (opts.backend === 'voxcpm') throw new Error('VoxCPM2 需要一个参考音色：先用 video.mjs voice-import 导入，或 voice-design 设计一个');
     backend = det.edge ? 'edge' : det.say ? 'say' : null;
   }
+  if (backend === 'voicestudio' && (!voice?.reference_audio || !voice?.reference_text)) {
+    throw new Error('VoiceStudio 需要带参考音频和逐字稿的音色：用 video.mjs voices 查看可用音色');
+  }
   if (backend === 'edge' && !det.edge) throw new Error(`edge-tts 还没装（不会自动下载）：${det.edgeInstall}`);
   if (!backend || !det[backend]) throw new Error(`没有可用的配音方式${opts.backend ? `（要求 ${opts.backend}）` : ''}：见 video.mjs doctor`);
   voice ||= { id: 'system', name: '系统语音', edge_fallback: 'zh-CN-YunxiNeural' };
   const chunks = planChunks(scenes, opts.say || {});
   const cdir = path.join(dir, 'chunks');
   fs.mkdirSync(cdir, { recursive: true });
-  const refSha = backend === 'voxcpm' ? crypto.createHash('sha1').update(fs.readFileSync(voice.reference_audio)).digest('hex').slice(0, 10) : '';
-  const ident = { backend, voice: voice.id, ref: refSha, steps: voice.steps || 16, model: backend === 'voxcpm' ? path.basename(det.voxcpm.model) : backend === 'edge' ? voice.edge_fallback || 'zh-CN-YunxiNeural' : 'Tingting', v: 3 };
-  log(`配音：${backend === 'voxcpm' ? `本地 VoxCPM2 · ${voice.name}（${voice.scope === 'local' ? '本机音色库' : '公开音色'}）` : backend === 'edge' ? `edge-tts · ${voice.edge_fallback || 'zh-CN-YunxiNeural'}` : 'macOS 系统语音（效果有限）'}，${chunks.length} 段`);
+  const refSha = ['voxcpm', 'voicestudio'].includes(backend) ? crypto.createHash('sha1').update(fs.readFileSync(voice.reference_audio)).update(backend === 'voicestudio' ? fs.readFileSync(voice.reference_text) : '').digest('hex').slice(0, 10) : '';
+  const ident = { backend, voice: voice.id, ref: refSha, steps: voice.steps || 16, model: backend === 'voicestudio' ? 'cosyvoice' : backend === 'voxcpm' ? path.basename(det.voxcpm.model) : backend === 'edge' ? voice.edge_fallback || 'zh-CN-YunxiNeural' : 'Tingting', v: 3 };
+  log(`配音：${backend === 'voicestudio' ? `本机 VoiceStudio · CosyVoice · ${voice.name}` : backend === 'voxcpm' ? `本地 VoxCPM2 · ${voice.name}（${voice.scope === 'local' ? '本机音色库' : '公开音色'}）` : backend === 'edge' ? `edge-tts · ${voice.edge_fallback || 'zh-CN-YunxiNeural'}` : 'macOS 系统语音（效果有限）'}，${chunks.length} 段`);
 
   const fileFor = (c, seed) => path.join(cdir, `${hash({ ...ident, text: c.spoken, style: c.style || '', seed })}.wav`);
   // Lines with English terms get more tries: a voice may need several seeds to pronounce a word recognizably.
@@ -392,6 +398,7 @@ export async function synthesize(scenes, dir, opts = {}) {
     else if (attempt === 0) log('  全部段落已缓存，直接复用');
     if (fresh) {
       if (backend === 'voxcpm') runVoxcpm(det, voice, items.filter((it) => !fs.existsSync(it.out)), cdir);
+      else if (backend === 'voicestudio') await runVoiceStudio(det.voicestudio, voice, items.filter((it) => freshSet.has(it.out)), toWav48);
       else if (backend === 'edge') runEdge(voice.edge_fallback || 'zh-CN-YunxiNeural', opts.rate || '+0%', items, cdir);
       else runSay(items);
     }
